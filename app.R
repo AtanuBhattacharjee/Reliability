@@ -85,6 +85,12 @@ surf_grid <- function(g, gg) {
   v <- as.numeric(predict(g, data.frame(w = 0, e1 = gg$e1, e2 = gg$e2),
                           type = "terms")[, "te(e1,e2)"]); v - mean(v)
 }
+# raw te() term at arbitrary points (uncentered); caller subtracts the grid mean
+pred_term <- function(g, e1, e2) {
+  if (is.null(g)) return(rep(NA, length(e1)))
+  as.numeric(predict(g, data.frame(w = 0, e1 = e1, e2 = e2),
+                     type = "terms")[, "te(e1,e2)"])
+}
 rho_vec <- function(eta, su) var(eta)/(var(eta) + su)   # per-subject reliability
 
 PAL <- function() hcl.colors(40, "YlOrRd", rev = TRUE)
@@ -157,6 +163,20 @@ ui <- fluidPage(
                    "At low reliability the plug-in surface is flattened in places ",
                    "and erratic in others \u2014 not a clean attenuation.")
         ),
+        tabPanel("Individual prediction",
+          br(),
+          fluidRow(
+            column(5,
+              uiOutput("subjUI"),
+              div(style = "margin:4px 0 10px 0;",
+                actionButton("pick_low",  "Least reliable", class = "btn-sm btn-default"),
+                actionButton("pick_high", "Most reliable",  class = "btn-sm btn-default"),
+                actionButton("pick_rand", "Random",         class = "btn-sm btn-default")),
+              uiOutput("box_irho1"), uiOutput("box_irho2"), uiOutput("box_ipred")),
+            column(7, plotOutput("indivPlot", height = "370px"))
+          ),
+          uiOutput("indivText")
+        ),
         tabPanel("About",
           br(),
           HTML("<div style='max-width:760px;font-size:14px;line-height:1.5;'>
@@ -210,10 +230,12 @@ server <- function(input, output, session) {
       zt <- f_true(gg$e1, gg$e2, input$truth); zt <- zt - mean(zt)
       go <- fit_surface(d$surv, d$surv$eta1_true, d$surv$eta2_true)
       gp <- fit_surface(d$surv, s$eta1_hat, s$eta2_hat)
-      out <- list(e1g = e1g, e2g = e2g, n = n, gg = gg,
+      trp <- pred_term(gp, gg$e1, gg$e2); gm <- mean(trp, na.rm = TRUE)
+      out <- list(e1g = e1g, e2g = e2g, n = n, gg = gg, N = input$N,
+                  truth = input$truth, s = s, surv = d$surv, gp = gp, gm = gm,
                   Zt = matrix(zt, n, n),
                   Zo = matrix(surf_grid(go, gg), n, n), edo = edf_of(go),
-                  Zp = matrix(surf_grid(gp, gg), n, n), edp = edf_of(gp),
+                  Zp = matrix(trp - gm, n, n), edp = edf_of(gp),
                   rho1 = rho_vec(s$eta1_hat, s$su1),
                   rho2 = rho_vec(s$eta2_hat, s$su2),
                   cens = mean(1 - d$surv$status), ev = sum(d$surv$status),
@@ -291,6 +313,67 @@ server <- function(input, output, session) {
     panel(a$Zo, a$e1g, a$e2g, sprintf("Oracle (EDF=%.1f)", a$edo), zl)
     panel(a$Zp, a$e1g, a$e2g, sprintf("Plug-in (EDF=%.1f)", a$edp), zl)
     if (!is.null(a$Zx)) panel(a$Zx, a$e1g, a$e2g, "SIMEX-corrected", zl)
+  })
+
+  # ---- individual-level prediction + measurement-error cloud ----
+  subj <- reactiveVal(1)
+  output$subjUI <- renderUI(
+    sliderInput("subj", "Subject (i)", 1, fit()$N, min(subj(), fit()$N), step = 1))
+  observeEvent(input$subj, subj(input$subj))
+  observeEvent(input$pick_low,  { a <- fit(); subj(which.min(pmin(a$rho1, a$rho2)))
+    updateSliderInput(session, "subj", value = subj()) })
+  observeEvent(input$pick_high, { a <- fit(); subj(which.max(pmin(a$rho1, a$rho2)))
+    updateSliderInput(session, "subj", value = subj()) })
+  observeEvent(input$pick_rand, { a <- fit(); subj(sample(a$N, 1))
+    updateSliderInput(session, "subj", value = subj()) })
+
+  indiv <- reactive({
+    a <- fit(); i <- max(1, min(subj(), a$N))
+    e1i <- a$s$eta1_hat[i]; e2i <- a$s$eta2_hat[i]
+    su1 <- a$s$su1[i];      su2 <- a$s$su2[i]
+    pred <- pred_term(a$gp, e1i, e2i) - a$gm
+    M <- 400
+    u1 <- rnorm(M, 0, sqrt(su1)); u2 <- rnorm(M, 0, sqrt(su2))
+    cloud <- pred_term(a$gp, e1i + u1, e2i + u2) - a$gm
+    tt <- f_true(a$gg$e1, a$gg$e2, a$truth)
+    truth_i <- f_true(a$surv$eta1_true[i], a$surv$eta2_true[i], a$truth) - mean(tt)
+    list(i = i, e1i = e1i, e2i = e2i, rho1 = a$rho1[i], rho2 = a$rho2[i],
+         pred = pred, lo = quantile(cloud, .05, names = FALSE),
+         hi = quantile(cloud, .95, names = FALSE),
+         ce1 = e1i + u1, ce2 = e2i + u2, truth_i = truth_i)
+  })
+
+  output$box_irho1 <- renderUI({ v <- indiv(); badge("Reliability \u2014 Biomarker 1",
+        sprintf("%.2f", v$rho1), v$rho1 >= 0.7) })
+  output$box_irho2 <- renderUI({ v <- indiv(); badge("Reliability \u2014 Biomarker 2",
+        sprintf("%.2f", v$rho2), v$rho2 >= 0.7) })
+  output$box_ipred <- renderUI({ v <- indiv(); badge("Predicted relative hazard",
+        sprintf("%.2f   (log-HR %.2f)", exp(v$pred), v$pred),
+        (v$rho1 >= 0.7 && v$rho2 >= 0.7)) })
+
+  output$indivPlot <- renderPlot({
+    a <- fit(); v <- indiv(); par(mar = c(4, 4, 2.5, 1))
+    image(a$e1g, a$e2g, a$Zp, col = PAL(), xlab = "Biomarker 1 summary",
+          ylab = "Biomarker 2 summary",
+          main = sprintf("Subject %d on the risk surface (\u03c1 = %.2f, %.2f)",
+                         v$i, v$rho1, v$rho2))
+    contour(a$e1g, a$e2g, a$Zp, add = TRUE, nlevels = 8, col = "grey35", labcex = .6)
+    points(v$ce1, v$ce2, pch = 16, cex = .45, col = adjustcolor("#1f6feb", .16))
+    points(v$e1i, v$e2i, pch = 21, bg = "white", col = "black", cex = 2.2, lwd = 2)
+  })
+
+  output$indivText <- renderUI({
+    v <- indiv(); covered <- v$truth_i >= v$lo && v$truth_i <= v$hi
+    HTML(sprintf("<div style='color:#555;font-size:13px;max-width:840px;'>
+      The white dot is subject %d's plug-in summary; the blue cloud is where this
+      subject's <b>measurement error</b> (kernel &Sigma;<sub>u,i</sub>) could place
+      them on the risk landscape. Predicted log-HR = <b>%.2f</b>, but the
+      estimated-covariate 90%% band spans <b>[%.2f, %.2f]</b> &mdash; a width set
+      entirely by this subject's reliability. The true log-HR is %.2f, which lies
+      <b>%s</b> the band. A wide cloud spanning different risk regions means the
+      individual prediction cannot be trusted, even though the cohort surface looks
+      smooth.</div>",
+      v$i, v$pred, v$lo, v$hi, v$truth_i, if (covered) "inside" else "outside"))
   })
 }
 
